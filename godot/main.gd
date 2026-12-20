@@ -1,0 +1,1083 @@
+extends Node3D
+## NIGHTFREIGHT: Monsoon Ledger — Godot edition.
+## Twin-prop mail plane through blue-hour fjords: thread lit sky-gates for
+## combo stamps, ride thermals, drop the rescue pod over the buoy, land on
+## the lit strip. 12 sorties x 2 stages, 4 storm fronts, 18 refits, 24 feats.
+## Everything is procedural: terrain, plane, aurora, rain, towns. No assets.
+
+const Gauges := preload("res://gauges.gd")
+
+# ---------- campaign data ----------
+const FRONTS := ["Lantern Squall", "Monsoon Ledger", "Glass Rain", "Last Post"]
+const REFITS := [
+	["Brass props", 40], ["Storm glass", 55], ["Float skirts", 45],
+	["Aurora lamps", 60], ["Ledger racks", 35], ["Monsoon seals", 70],
+	["Thermal vanes", 65], ["Pod winch", 50], ["Wing ribs", 75],
+	["Engine cowls", 80], ["Belly plate", 60], ["Gate compass", 90],
+	["Rain gutters", 30], ["Fuel bladders", 85], ["Nav lanterns", 45],
+	["Cargo nets", 40], ["Storm rudder", 95], ["Postmaster seal", 120],
+]
+const FEATS := [
+	"First stamp", "Combo x3", "Combo x5", "Clean gates", "Pod on the buoy",
+	"Splash under 10 m", "Thermal rider", "No damage", "Full tanks home",
+	"Night owl", "Storm runner", "Ledger balanced", "Six gauges lit",
+	"Low pass", "High road", "Rain dancer", "Aurora witness", "Strip kiss",
+	"Heavy post", "Light post", "Front cleared", "Half the ledger",
+	"Postmaster", "Monsoon Ledger closed",
+]
+
+# ---------- flight state ----------
+var mode := "cover"          # cover | cockpit | chart | manifest | fly
+var shot_path := ""
+var frames := 0
+var pos := Vector3(0, 46, 60)
+var yaw := 0.0
+var pitch := 0.03
+var roll := 0.0
+var speed := 62.0            # m/s-ish, shown as knots
+var throttle := 0.72
+var fuel := 84.0
+var stamps := 60
+var combo := 3
+var gate_idx := 3            # next gate (0-based), 8 per stage
+var gates_hit := 0
+var sortie := 4
+var stage := 1
+var damage := {"wing": 100.0, "engine": 100.0, "belly": 100.0}
+var pod_state := "aboard"    # aboard | falling | splashed
+var pod_pos := Vector3.ZERO
+var pod_vel := Vector3.ZERO
+var pod_score := -1.0
+var message := ""
+var message_t := 0.0
+var time := 0.0
+var owned: Array = [true, true, false, true, false, false]
+var feats_done := 11
+var landed := false
+var rng := RandomNumberGenerator.new()
+
+var plane: Node3D
+var camera: Camera3D
+var props: Array = []
+var gate_nodes: Array = []
+var pod_node: MeshInstance3D
+var hud_labels := {}
+var gauges: Control
+var canopy_node: Node3D
+var ui_root: CanvasLayer
+
+func gate_pos(i: int) -> Vector3:
+	# Gates march down the fjord, alternating offsets, climbing gently.
+	var x: float = [0.0, -26.0, 22.0, -14.0, 30.0, -30.0, 12.0, 0.0][i % 8]
+	var y: float = [52.0, 58.0, 50.0, 64.0, 56.0, 68.0, 60.0, 54.0][i % 8]
+	return Vector3(x, y, -160.0 - float(i) * 230.0)
+
+func buoy_pos() -> Vector3:
+	return Vector3(18, 1.5, -1980)
+
+func strip_pos() -> Vector3:
+	return Vector3(0, 2, -2320)
+
+func terrain_h(x: float, z: float) -> float:
+	# Fjord: water channel in the middle, steep ridged walls either side.
+	var ax := absf(x)
+	var wall := smoothstep(70.0, 340.0, ax)
+	var ridge := sin(z * 0.011 + ax * 0.02) * 14.0 + sin(z * 0.004 - ax * 0.008) * 22.0
+	var h := -6.0 + wall * (95.0 + ridge + ax * 0.22)
+	h += smoothstep(500.0, 900.0, ax) * 160.0
+	return h
+
+# ---------- material / mesh helpers ----------
+func mat(color: Color, rough := 0.85, metal := 0.0, emission := 0.0) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	m.roughness = rough
+	m.metallic = metal
+	if emission > 0.0:
+		m.emission_enabled = true
+		m.emission = color
+		m.emission_energy_multiplier = emission
+	return m
+
+func add_mesh(parent: Node, mesh: Mesh, material: Material, at: Vector3,
+		rot := Vector3.ZERO, scl := Vector3.ONE) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	if material:
+		mi.material_override = material
+	mi.position = at
+	mi.rotation = rot
+	mi.scale = scl
+	parent.add_child(mi)
+	return mi
+
+func box(size: Vector3) -> BoxMesh:
+	var b := BoxMesh.new()
+	b.size = size
+	return b
+
+func sphere(r: float) -> SphereMesh:
+	var s := SphereMesh.new()
+	s.radius = r
+	s.height = r * 2.0
+	s.radial_segments = 20
+	s.rings = 12
+	return s
+
+func cyl(rt: float, rb: float, h: float) -> CylinderMesh:
+	var c := CylinderMesh.new()
+	c.top_radius = rt
+	c.bottom_radius = rb
+	c.height = h
+	c.radial_segments = 20
+	return c
+
+func _ready() -> void:
+	rng.seed = 20261220
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--mode="):
+			mode = arg.trim_prefix("--mode=")
+		elif arg.begins_with("--shot="):
+			shot_path = arg.trim_prefix("--shot=")
+		elif arg == "--simtest":
+			mode = "simtest"
+	build_world()
+	build_plane()
+	build_ui()
+	if mode == "simtest":
+		run_simtest()
+		return
+	apply_mode_pose()
+
+# ---------- world ----------
+func build_world() -> void:
+	# Sky: blue-hour gradient, warm horizon band, teal zenith.
+	var sky_mat := ProceduralSkyMaterial.new()
+	sky_mat.sky_top_color = Color(0.015, 0.05, 0.18)
+	sky_mat.sky_horizon_color = Color(0.20, 0.38, 0.50)
+	sky_mat.sky_curve = 0.14
+	sky_mat.sky_energy_multiplier = 0.95
+	sky_mat.ground_bottom_color = Color(0.03, 0.07, 0.13)
+	sky_mat.ground_horizon_color = Color(0.30, 0.42, 0.48)
+	sky_mat.sun_angle_max = 18.0
+	sky_mat.sun_curve = 0.08
+	var sky := Sky.new()
+	sky.sky_material = sky_mat
+	var env := Environment.new()
+	env.background_mode = Environment.BG_SKY
+	env.sky = sky
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	env.ambient_light_energy = 0.72
+	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+	env.fog_enabled = true
+	env.fog_light_color = Color(0.16, 0.30, 0.42)
+	env.fog_density = 0.00042
+	env.tonemap_mode = Environment.TONE_MAPPER_ACES
+	env.glow_enabled = true
+	env.glow_intensity = 0.55
+	env.glow_strength = 0.9
+	env.adjustment_enabled = true
+	env.adjustment_brightness = 1.0
+	env.adjustment_contrast = 1.05
+	env.adjustment_saturation = 1.12
+	var we := WorldEnvironment.new()
+	we.environment = env
+	add_child(we)
+
+	# Moonlight key + warm fill from the horizon.
+	var moon := DirectionalLight3D.new()
+	moon.light_color = Color(0.82, 0.88, 1.0)
+	moon.light_energy = 0.85
+	moon.shadow_enabled = true
+	moon.rotation_degrees = Vector3(-38, -32, 0)
+	add_child(moon)
+	var fill := DirectionalLight3D.new()
+	fill.light_color = Color(1.0, 0.72, 0.45)
+	fill.light_energy = 0.38
+	fill.rotation_degrees = Vector3(-8, 155, 0)
+	add_child(fill)
+
+	camera = Camera3D.new()
+	camera.fov = 62.0
+	camera.far = 4000.0
+	add_child(camera)
+
+	build_terrain()
+	build_water()
+	build_aurora()
+	build_stars_moon()
+	build_towns()
+	build_gates()
+	build_strip_buoy()
+	build_rain()
+
+func build_terrain() -> void:
+	var nx := 72
+	var nz := 110
+	var x0 := -780.0
+	var x1 := 780.0
+	var z0 := 420.0
+	var z1 := -2700.0
+	var verts := PackedVector3Array()
+	var colors := PackedColorArray()
+	var normals := PackedVector3Array()
+	var idx := PackedInt32Array()
+	var heights: Array = []
+	for j in nz + 1:
+		var row: Array = []
+		for i in nx + 1:
+			var x := lerpf(x0, x1, float(i) / nx)
+			var z := lerpf(z0, z1, float(j) / nz)
+			row.append(terrain_h(x, z))
+		heights.append(row)
+	for j in nz + 1:
+		for i in nx + 1:
+			var x := lerpf(x0, x1, float(i) / nx)
+			var z := lerpf(z0, z1, float(j) / nz)
+			var h: float = heights[j][i]
+			verts.append(Vector3(x, h, z))
+			var hx: float = heights[j][mini(i + 1, nx)] - heights[j][maxi(i - 1, 0)]
+			var hz: float = heights[mini(j + 1, nz)][i] - heights[maxi(j - 1, 0)][i]
+			normals.append(Vector3(-hx * 2.2, 42.0, hz * 2.2).normalized())
+			colors.append(terrain_color(h, x, z))
+	for j in nz:
+		for i in nx:
+			var a := j * (nx + 1) + i
+			var b := a + 1
+			var c := a + nx + 1
+			var d := c + 1
+			idx.append_array([a, c, b, b, c, d])
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_COLOR] = colors
+	arrays[Mesh.ARRAY_INDEX] = idx
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var m := StandardMaterial3D.new()
+	m.vertex_color_use_as_albedo = true
+	m.roughness = 0.95
+	add_mesh(self, mesh, m, Vector3.ZERO)
+
+func terrain_color(h: float, x: float, z: float) -> Color:
+	# Continuous ramp: deep shore -> pine green -> slate rock -> snow cream.
+	var n := 0.5 + 0.5 * sin(x * 0.05 + z * 0.037) * sin(z * 0.021 - x * 0.013)
+	if h < 2.0:
+		return Color(0.10, 0.23, 0.24).lerp(Color(0.16, 0.32, 0.30), n)
+	if h < 26.0:
+		return Color(0.06, 0.24, 0.18).lerp(Color(0.12, 0.34, 0.22), n)
+	if h < 62.0:
+		return Color(0.13, 0.32, 0.25).lerp(Color(0.24, 0.36, 0.32), n)
+	if h < 105.0:
+		return Color(0.28, 0.33, 0.40).lerp(Color(0.42, 0.44, 0.46), n)
+	return Color(0.62, 0.68, 0.78).lerp(Color(0.85, 0.86, 0.88), n)
+
+func build_water() -> void:
+	var pm := PlaneMesh.new()
+	pm.size = Vector2(340, 3300)
+	var m := StandardMaterial3D.new()
+	m.albedo_color = Color(0.02, 0.20, 0.34)
+	m.roughness = 0.38
+	m.metallic = 0.15
+	m.emission_enabled = true
+	m.emission = Color(0.02, 0.13, 0.24)
+	m.emission_energy_multiplier = 0.55
+	add_mesh(self, pm, m, Vector3(0, 0.0, -1150))
+	# Moon glitter: scattered short dashes, no straight lane down the channel.
+	var lm := StandardMaterial3D.new()
+	lm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	lm.albedo_color = Color(0.75, 0.88, 0.95, 0.20)
+	lm.emission_enabled = true
+	lm.emission = Color(0.7, 0.85, 0.95)
+	lm.emission_energy_multiplier = 0.55
+	lm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var wrng := RandomNumberGenerator.new()
+	wrng.seed = 20261221
+	for k in 130:
+		var dash := PlaneMesh.new()
+		dash.size = Vector2(wrng.randf_range(6.0, 22.0), wrng.randf_range(1.2, 3.0))
+		var dx := wrng.randf_range(-120.0, 120.0)
+		var dz := wrng.randf_range(-2600.0, 300.0)
+		var dm2 := add_mesh(self, dash, lm, Vector3(dx, 0.25, dz),
+			Vector3(0, wrng.randf_range(-0.25, 0.25), 0))
+		dm2.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+func build_aurora() -> void:
+	var shader := Shader.new()
+	shader.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, depth_draw_never;
+uniform float phase = 0.0;
+void vertex() {
+	VERTEX.y += sin(UV.x * 9.0 + phase + TIME * 0.35) * 26.0;
+	VERTEX.z += cos(UV.x * 6.0 + phase) * 40.0;
+}
+void fragment() {
+	float band = sin(UV.x * 22.0 + phase * 2.0 + TIME * 0.22) * 0.5 + 0.5;
+	float vert = smoothstep(0.0, 0.35, UV.y) * smoothstep(1.0, 0.45, UV.y);
+	vec3 col = mix(vec3(0.10, 0.95, 0.62), vec3(0.35, 0.55, 1.0), UV.y);
+	ALBEDO = col;
+	ALPHA = vert * (0.26 + 0.42 * band);
+	EMISSION = col * 1.6;
+}
+"""
+	for k in 3:
+		var quad := QuadMesh.new()
+		quad.size = Vector2(2600, 300 + k * 90)
+		var sm := ShaderMaterial.new()
+		sm.shader = shader
+		sm.set_shader_parameter("phase", float(k) * 2.1)
+		var mi := add_mesh(self, quad, sm,
+			Vector3(-150 + k * 160, 320 + k * 60, -1400 - k * 240),
+			Vector3(deg_to_rad(-16), deg_to_rad(4 - k * 5), deg_to_rad(-7 + k * 4)))
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+func build_stars_moon() -> void:
+	var star_mat := mat(Color(0.95, 0.97, 1.0), 1, 0, 2.2)
+	var star_mesh := sphere(1.6)
+	for i in 260:
+		var a := rng.randf_range(-1.15, 1.15)
+		var e := rng.randf_range(0.18, 1.25)
+		var d := 2600.0
+		var p := Vector3(sin(a) * cos(e), sin(e), -cos(a) * cos(e)) * d + Vector3(0, 0, -500)
+		var s := rng.randf_range(0.5, 1.6)
+		var mi := add_mesh(self, star_mesh, star_mat, p, Vector3.ZERO, Vector3.ONE * s)
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# Moon disc + halo.
+	var moon := add_mesh(self, sphere(85), mat(Color(0.98, 0.95, 0.86), 1, 0, 1.9),
+		Vector3(620, 560, -2300))
+	moon.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+func build_towns() -> void:
+	# Pine forest on the lower slopes (instanced cones, two greens).
+	var trunk_mat := mat(Color(0.23, 0.15, 0.10))
+	var pine_mats := [mat(Color(0.07, 0.28, 0.18)), mat(Color(0.10, 0.36, 0.22)),
+		mat(Color(0.05, 0.22, 0.20))]
+	var cone := cyl(0.2, 3.4, 11.0)
+	var cone2 := cyl(0.15, 2.4, 8.0)
+	for i in 650:
+		var side := 1.0 if rng.randf() < 0.5 else -1.0
+		var x := side * rng.randf_range(85.0, 330.0)
+		var z := rng.randf_range(320.0, -2550.0)
+		var h := terrain_h(x, z)
+		if h < 1.0 or h > 46.0:
+			continue
+		var s := rng.randf_range(0.8, 1.7)
+		var pm: Material = pine_mats[i % 3]
+		add_mesh(self, cone, pm, Vector3(x, h + 5.0 * s, z), Vector3.ZERO, Vector3.ONE * s)
+		add_mesh(self, cone2, pm, Vector3(x, h + 10.5 * s, z), Vector3.ZERO, Vector3.ONE * s)
+	# Lantern shore houses: warm windows in clusters along both banks.
+	var wall_mats := [mat(Color(0.55, 0.30, 0.22)), mat(Color(0.72, 0.62, 0.48)),
+		mat(Color(0.35, 0.42, 0.50)), mat(Color(0.62, 0.42, 0.28))]
+	var roof_mat := mat(Color(0.16, 0.14, 0.18))
+	var win_mat := mat(Color(1.0, 0.72, 0.34), 1, 0, 2.6)
+	for cluster in 14:
+		var side := 1.0 if cluster % 2 == 0 else -1.0
+		var cz := -120.0 - cluster * 175.0 + rng.randf_range(-40, 40)
+		for k in rng.randi_range(3, 6):
+			var x := side * rng.randf_range(96.0, 150.0)
+			var z := cz + rng.randf_range(-46, 46)
+			var h := maxf(terrain_h(x, z), 1.5)
+			var w := rng.randf_range(7, 11)
+			var hh := rng.randf_range(5, 8)
+			add_mesh(self, box(Vector3(w, hh, w * 0.85)), wall_mats[(cluster + k) % 4],
+				Vector3(x, h + hh * 0.5, z), Vector3(0, rng.randf_range(-0.4, 0.4), 0))
+			add_mesh(self, cyl(0.1, w * 0.72, 3.2), roof_mat,
+				Vector3(x, h + hh + 1.4, z), Vector3(0, PI / 4, 0))
+			for wn in 3:
+				add_mesh(self, box(Vector3(1.1, 1.4, 0.2)), win_mat,
+					Vector3(x - side * (w * 0.5 + 0.1), h + 2.0 + wn * 1.9,
+						z + rng.randf_range(-w * 0.3, w * 0.3)))
+	# Fishing boats with lanterns on the water.
+	var hull_mat := mat(Color(0.45, 0.22, 0.16))
+	var lamp_mat := mat(Color(1.0, 0.66, 0.28), 1, 0, 3.0)
+	for i in 16:
+		var x := rng.randf_range(-58, 58)
+		var z := rng.randf_range(-60, -2350)
+		add_mesh(self, box(Vector3(3.2, 1.6, 9)), hull_mat, Vector3(x, 0.8, z),
+			Vector3(0, rng.randf_range(0, TAU), 0))
+		add_mesh(self, sphere(0.55), lamp_mat, Vector3(x, 3.4, z))
+	# Lighthouse on the point, sweeping beam.
+	var lx := 118.0
+	var lz := -760.0
+	var lh := terrain_h(lx, lz)
+	add_mesh(self, cyl(3.2, 4.6, 30), mat(Color(0.92, 0.90, 0.86)), Vector3(lx, lh + 15, lz))
+	add_mesh(self, cyl(3.9, 4.2, 6), mat(Color(0.78, 0.24, 0.18)), Vector3(lx, lh + 19, lz))
+	add_mesh(self, sphere(2.6), mat(Color(1.0, 0.85, 0.5), 1, 0, 3.2), Vector3(lx, lh + 32, lz))
+	var beam := cyl(0.6, 15.0, 190.0)
+	var bm := StandardMaterial3D.new()
+	bm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	bm.albedo_color = Color(1.0, 0.88, 0.55, 0.10)
+	bm.emission_enabled = true
+	bm.emission = Color(1.0, 0.85, 0.5)
+	bm.emission_energy_multiplier = 0.8
+	bm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var beam_mi := add_mesh(self, beam, bm, Vector3(lx - 85, lh + 30, lz - 30),
+		Vector3(deg_to_rad(90), 0, deg_to_rad(78)))
+	beam_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+func build_gates() -> void:
+	for i in 8:
+		var p := gate_pos(i)
+		var is_next := i == gate_idx
+		var col := Color(1.0, 0.60, 0.14) if is_next else Color(0.10, 0.88, 0.78)
+		var torus := TorusMesh.new()
+		torus.inner_radius = 15.0
+		torus.outer_radius = 16.6
+		torus.rings = 48
+		torus.ring_segments = 12
+		var mi := add_mesh(self, torus, mat(col, 0.4, 0.2, 1.15 if is_next else 0.85), p, Vector3(PI / 2, 0, 0))
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		gate_nodes.append(mi)
+		# Beacon pips around the ring.
+		var pip_mat := mat(Color(1.0, 0.85, 0.45), 1, 0, 1.6)
+		for k in 8:
+			var a := TAU * float(k) / 8.0
+			add_mesh(self, sphere(0.85), pip_mat,
+				p + Vector3(cos(a) * 15.8, sin(a) * 15.8, 0))
+		# Light pillar so the gate reads from far off.
+		var pillar := cyl(1.1, 2.6, p.y)
+		var pm := StandardMaterial3D.new()
+		pm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		pm.albedo_color = Color(col.r, col.g, col.b, 0.13)
+		pm.emission_enabled = true
+		pm.emission = col
+		pm.emission_energy_multiplier = 0.7
+		pm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		var pil := add_mesh(self, pillar, pm, Vector3(p.x, p.y * 0.5, p.z))
+		pil.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+func build_strip_buoy() -> void:
+	# Lit landing strip on the water: deck + edge lanterns + threshold bar.
+	var sp := strip_pos()
+	add_mesh(self, box(Vector3(26, 1.2, 210)), mat(Color(0.16, 0.20, 0.26), 0.6, 0.3),
+		Vector3(sp.x, 0.6, sp.z))
+	var edge := mat(Color(0.45, 1.0, 0.85), 1, 0, 2.8)
+	var amber := mat(Color(1.0, 0.70, 0.30), 1, 0, 2.8)
+	for k in 11:
+		var z := sp.z + 100.0 - k * 20.0
+		add_mesh(self, sphere(0.8), edge, Vector3(sp.x - 13, 1.8, z))
+		add_mesh(self, sphere(0.8), edge, Vector3(sp.x + 13, 1.8, z))
+	for k in 5:
+		add_mesh(self, sphere(0.9), amber, Vector3(sp.x - 10 + k * 5, 1.8, sp.z + 104))
+	# Rescue buoy: red-white float with a pulsing ring.
+	var bp := buoy_pos()
+	add_mesh(self, cyl(2.2, 2.8, 4.5), mat(Color(0.85, 0.25, 0.18)), Vector3(bp.x, 2.2, bp.z))
+	add_mesh(self, cyl(2.35, 2.35, 1.4), mat(Color(0.95, 0.93, 0.88)), Vector3(bp.x, 3.4, bp.z))
+	add_mesh(self, sphere(0.9), amber, Vector3(bp.x, 5.6, bp.z))
+	var ring := TorusMesh.new()
+	ring.inner_radius = 9.0
+	ring.outer_radius = 9.7
+	ring.rings = 40
+	ring.ring_segments = 8
+	add_mesh(self, ring, mat(Color(1.0, 0.72, 0.30), 0.5, 0, 1.8),
+		Vector3(bp.x, 0.7, bp.z), Vector3(PI / 2, 0, 0))
+
+func build_rain() -> void:
+	var rain := CPUParticles3D.new()
+	rain.amount = 900
+	rain.lifetime = 0.9
+	rain.emission_shape = CPUParticles3D.EMISSION_SHAPE_BOX
+	rain.emission_box_extents = Vector3(90, 45, 90)
+	rain.direction = Vector3(0.18, -1, 0.05)
+	rain.spread = 4.0
+	rain.initial_velocity_min = 55.0
+	rain.initial_velocity_max = 75.0
+	rain.gravity = Vector3.ZERO
+	rain.scale_amount_min = 0.6
+	rain.scale_amount_max = 1.1
+	var drop := box(Vector3(0.05, 1.5, 0.05))
+	var dm := StandardMaterial3D.new()
+	dm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	dm.albedo_color = Color(0.75, 0.88, 1.0, 0.4)
+	dm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	drop.material = dm
+	rain.mesh = drop
+	rain.position = Vector3(0, 70, -120)
+	rain.name = "Rain"
+	add_child(rain)
+
+# ---------- the plane ----------
+func build_plane() -> void:
+	plane = Node3D.new()
+	add_child(plane)
+	var cream := mat(Color(0.94, 0.88, 0.76), 0.45, 0.15)
+	var navy := mat(Color(0.10, 0.18, 0.34), 0.4, 0.25)
+	var red := mat(Color(0.80, 0.26, 0.18), 0.5, 0.1)
+	var brass := mat(Color(0.85, 0.62, 0.28), 0.35, 0.7)
+	var glass := mat(Color(0.35, 0.62, 0.78), 0.15, 0.4, 0.35)
+	# Fuselage: capsule along -Z (nose forward), navy belly band, brass spine.
+	var fus := CapsuleMesh.new()
+	fus.radius = 1.55
+	fus.height = 11.5
+	fus.radial_segments = 20
+	add_mesh(plane, fus, cream, Vector3(0, 0, 0), Vector3(PI / 2, 0, 0))
+	add_mesh(plane, box(Vector3(2.2, 0.5, 8.5)), navy, Vector3(0, -1.15, 0.4))
+	add_mesh(plane, box(Vector3(0.5, 0.35, 7.5)), brass, Vector3(0, 1.45, 0.6))
+	# Cockpit canopy + lit cabin windows.
+	canopy_node = add_mesh(plane, sphere(1.25), glass, Vector3(0, 1.05, -3.1),
+		Vector3.ZERO, Vector3(1.0, 0.72, 1.5))
+	var win := mat(Color(1.0, 0.78, 0.42), 1, 0, 2.4)
+	for k in 4:
+		add_mesh(plane, sphere(0.30), win, Vector3(-1.48, 0.45, -1.4 + k * 1.5))
+		add_mesh(plane, sphere(0.30), win, Vector3(1.48, 0.45, -1.4 + k * 1.5))
+	# High wing with red tips, slight dihedral via two panels.
+	for side in [-1.0, 1.0]:
+		var wing := add_mesh(plane, box(Vector3(8.6, 0.32, 2.6)), cream,
+			Vector3(side * 4.6, 1.55, -0.7), Vector3(0, 0, side * deg_to_rad(4)))
+		add_mesh(plane, box(Vector3(1.7, 0.36, 2.6)), red,
+			Vector3(side * 8.6, 1.86, -0.7), Vector3(0, 0, side * deg_to_rad(4)))
+		add_mesh(plane, box(Vector3(8.6, 0.14, 0.5)), navy,
+			Vector3(side * 4.6, 1.36, 0.45), Vector3(0, 0, side * deg_to_rad(4)))
+		# Engine nacelle + spinning prop + translucent blur disc.
+		add_mesh(plane, cyl(0.85, 0.95, 3.6), navy, Vector3(side * 3.4, 1.05, -1.5),
+			Vector3(PI / 2, 0, 0))
+		add_mesh(plane, sphere(0.55), brass, Vector3(side * 3.4, 1.05, -3.45))
+		var prop := Node3D.new()
+		prop.position = Vector3(side * 3.4, 1.05, -3.55)
+		plane.add_child(prop)
+		for b in 3:
+			add_mesh(prop, box(Vector3(0.22, 3.1, 0.10)), mat(Color(0.20, 0.14, 0.10), 0.5),
+				Vector3.ZERO, Vector3(0, 0, TAU * float(b) / 3.0))
+		props.append(prop)
+		var disc := cyl(1.75, 1.75, 0.06)
+		var dm := StandardMaterial3D.new()
+		dm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		dm.albedo_color = Color(0.85, 0.90, 0.95, 0.22)
+		dm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		var disc_mi := add_mesh(plane, disc, dm, Vector3(side * 3.4, 1.05, -3.6),
+			Vector3(PI / 2, 0, 0))
+		disc_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		# Floats on struts (red, with brass caps).
+		add_mesh(plane, cyl(0.55, 0.35, 6.4), red, Vector3(side * 2.3, -2.9, -0.5),
+			Vector3(PI / 2, 0, 0))
+		add_mesh(plane, sphere(0.5), brass, Vector3(side * 2.3, -2.9, -3.7))
+		add_mesh(plane, box(Vector3(0.18, 1.9, 0.18)), navy, Vector3(side * 2.0, -1.9, -2.2),
+			Vector3(0, 0, side * deg_to_rad(18)))
+		add_mesh(plane, box(Vector3(0.18, 1.9, 0.18)), navy, Vector3(side * 2.0, -1.9, 1.2),
+			Vector3(0, 0, side * deg_to_rad(18)))
+	# Tail: fin + stabilisers, red with brass ledger stripe.
+	add_mesh(plane, box(Vector3(0.28, 3.0, 2.2)), red, Vector3(0, 1.9, 5.0),
+		Vector3(deg_to_rad(-12), 0, 0))
+	add_mesh(plane, box(Vector3(5.6, 0.26, 1.7)), cream, Vector3(0, 0.75, 5.3))
+	add_mesh(plane, box(Vector3(0.34, 0.5, 2.0)), brass, Vector3(0, 2.6, 5.05),
+		Vector3(deg_to_rad(-12), 0, 0))
+	# Rescue pod slung under the belly, white cross on red.
+	pod_node = add_mesh(plane, box(Vector3(1.5, 1.5, 2.4)), red, Vector3(0, -2.2, 0.2))
+	add_mesh(plane, box(Vector3(0.9, 0.3, 0.1)), mat(Color(0.97, 0.95, 0.9), 1, 0, 0.6),
+		Vector3(0, -2.2, 1.45))
+	add_mesh(plane, box(Vector3(0.3, 0.9, 0.1)), mat(Color(0.97, 0.95, 0.9), 1, 0, 0.6),
+		Vector3(0, -2.2, 1.45))
+	# Nav lights: red port, green starboard, white tail — plus a warm cabin glow.
+	add_mesh(plane, sphere(0.34), mat(Color(1, 0.22, 0.16), 1, 0, 3.4), Vector3(-9.5, 1.9, -0.7))
+	add_mesh(plane, sphere(0.34), mat(Color(0.25, 1, 0.5), 1, 0, 3.4), Vector3(9.5, 1.9, -0.7))
+	add_mesh(plane, sphere(0.26), mat(Color(1, 1, 0.95), 1, 0, 3.0), Vector3(0, 0.9, 6.2))
+	var glow := OmniLight3D.new()
+	glow.light_color = Color(1.0, 0.78, 0.5)
+	glow.light_energy = 0.35
+	glow.omni_range = 26.0
+	glow.position = Vector3(0, 4.5, 1.5)
+	plane.add_child(glow)
+	var head := SpotLight3D.new()
+	head.light_color = Color(1.0, 0.9, 0.7)
+	head.light_energy = 0.9
+	head.spot_range = 260.0
+	head.spot_angle = 12.0
+	head.position = Vector3(0, 0.4, -4)
+	head.rotation_degrees = Vector3(-4, 180, 0)
+	plane.add_child(head)
+
+# ---------- UI ----------
+func panel_style() -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = Color(0.03, 0.06, 0.13, 0.88)
+	s.border_color = Color(0.85, 0.62, 0.28)
+	s.set_border_width_all(2)
+	s.set_corner_radius_all(10)
+	s.set_content_margin_all(14)
+	return s
+
+func make_label(parent: Node, text: String, size_px: int, color: Color,
+		at: Vector2, align := HORIZONTAL_ALIGNMENT_LEFT) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.add_theme_font_size_override("font_size", size_px)
+	l.add_theme_color_override("font_color", color)
+	l.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.75))
+	l.add_theme_constant_override("shadow_offset_x", 2)
+	l.add_theme_constant_override("shadow_offset_y", 2)
+	l.position = at
+	l.horizontal_alignment = align
+	parent.add_child(l)
+	return l
+
+func hud_panel(at: Vector2, w: float) -> VBoxContainer:
+	var p := PanelContainer.new()
+	p.add_theme_stylebox_override("panel", panel_style())
+	p.position = at
+	p.custom_minimum_size = Vector2(w, 0)
+	ui_root.add_child(p)
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 2)
+	p.add_child(v)
+	return v
+
+func build_ui() -> void:
+	ui_root = CanvasLayer.new()
+	add_child(ui_root)
+	var cream := Color(0.97, 0.93, 0.84)
+	var brass := Color(1.0, 0.78, 0.42)
+	var teal := Color(0.45, 1.0, 0.88)
+	# Left: flight data. Right: airframe. Centre top: objective.
+	var left := hud_panel(Vector2(18, 16), 252)
+	hud_labels["ledger"] = make_label(left, "NIGHTFREIGHT LEDGER", 15, brass, Vector2.ZERO)
+	hud_labels["alt"] = make_label(left, "ALT 0837 ft", 34, cream, Vector2.ZERO)
+	hud_labels["spd"] = make_label(left, "SPD 138 kt   HDG 004°", 20, cream, Vector2.ZERO)
+	hud_labels["vs"] = make_label(left, "V/S +23.0 m/s", 17, teal, Vector2.ZERO)
+	var right := hud_panel(Vector2(1280 - 308 - 18, 16), 308)
+	hud_labels["airframe"] = make_label(right, "AIRFRAME", 15, brass, Vector2.ZERO)
+	for key in ["fuel", "wing", "engine", "belly"]:
+		hud_labels[key] = make_label(right, "", 18, cream, Vector2.ZERO)
+	var centre := hud_panel(Vector2(440, 16), 400)
+	hud_labels["objective"] = make_label(centre, "", 24, cream, Vector2.ZERO,
+		HORIZONTAL_ALIGNMENT_CENTER)
+	hud_labels["subobjective"] = make_label(centre, "", 17, brass, Vector2.ZERO,
+		HORIZONTAL_ALIGNMENT_CENTER)
+	hud_labels["message"] = make_label(ui_root, "", 40, brass, Vector2(240, 150),
+		HORIZONTAL_ALIGNMENT_CENTER)
+	hud_labels["message"].size = Vector2(800, 60)
+	# Route strip along the bottom (gates -> drop -> strip).
+	hud_labels["route"] = make_label(ui_root, "", 18, teal, Vector2(190, 688),
+		HORIZONTAL_ALIGNMENT_CENTER)
+	hud_labels["route"].size = Vector2(900, 26)
+	# Gauges (cockpit only).
+	gauges = Gauges.new()
+	gauges.position = Vector2.ZERO
+	gauges.size = Vector2(1280, 720)
+	gauges.visible = false
+	ui_root.add_child(gauges)
+	if mode == "cover":
+		build_cover_ui(cream, brass, teal)
+	elif mode == "chart":
+		build_chart_ui(cream, brass, teal)
+	elif mode == "manifest":
+		build_manifest_ui(cream, brass, teal)
+	refresh_hud()
+
+func big_panel(at: Vector2, size_px: Vector2) -> VBoxContainer:
+	var p := PanelContainer.new()
+	var s := panel_style()
+	s.bg_color = Color(0.03, 0.06, 0.13, 0.93)
+	s.set_border_width_all(3)
+	s.set_content_margin_all(26)
+	p.add_theme_stylebox_override("panel", s)
+	p.position = at
+	p.size = size_px
+	ui_root.add_child(p)
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 8)
+	p.add_child(v)
+	return v
+
+func build_cover_ui(cream: Color, brass: Color, teal: Color) -> void:
+	hud_labels["objective"].get_parent().get_parent().visible = false
+	hud_labels["route"].visible = false
+	# Dark backing plate so the title never fights the sky-gate ring behind it.
+	var plate := PanelContainer.new()
+	var ps := panel_style()
+	ps.bg_color = Color(0.02, 0.05, 0.11, 0.55)
+	ps.border_color = Color(0.85, 0.62, 0.28, 0.35)
+	plate.add_theme_stylebox_override("panel", ps)
+	plate.position = Vector2(332, 62)
+	plate.size = Vector2(616, 196)
+	ui_root.add_child(plate)
+	var title := make_label(ui_root, "NIGHTFREIGHT", 76, cream, Vector2(140, 78),
+		HORIZONTAL_ALIGNMENT_CENTER)
+	title.size = Vector2(1000, 104)
+	var sub := make_label(ui_root, "M O N S O O N   L E D G E R", 32, brass,
+		Vector2(240, 176), HORIZONTAL_ALIGNMENT_CENTER)
+	sub.size = Vector2(800, 42)
+	var tag := make_label(ui_root,
+		"A blue-hour mail run under aurora, through four storm fronts", 21, teal,
+		Vector2(240, 220), HORIZONTAL_ALIGNMENT_CENTER)
+	tag.size = Vector2(800, 30)
+	var foot := make_label(ui_root,
+		"WASD pitch & roll · Shift/Ctrl throttle · Space drop pod · C cockpit · Enter fly",
+		19, cream, Vector2(190, 640), HORIZONTAL_ALIGNMENT_CENTER)
+	foot.size = Vector2(900, 28)
+
+func grid_row(parent: Node, cells: Array, widths: Array, size_px: int,
+		color: Color) -> void:
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 10)
+	parent.add_child(h)
+	for i in cells.size():
+		var l := make_label(h, String(cells[i]), size_px, color, Vector2.ZERO)
+		l.custom_minimum_size = Vector2(float(widths[i]), 0)
+
+func build_chart_ui(cream: Color, brass: Color, teal: Color) -> void:
+	for k in ["alt", "objective", "airframe"]:
+		hud_labels[k].get_parent().get_parent().visible = false
+	hud_labels["route"].visible = false
+	var v := big_panel(Vector2(150, 84), Vector2(980, 552))
+	make_label(v, "CHART ROOM — THE MONSOON LEDGER", 34, brass, Vector2.ZERO,
+		HORIZONTAL_ALIGNMENT_CENTER)
+	make_label(v, "Sortie 4 of 12 · Front II — Monsoon Ledger · stamps 60 · feats 11/24",
+		21, teal, Vector2.ZERO, HORIZONTAL_ALIGNMENT_CENTER)
+	# Campaign route: 12 sorties, each number bound to its own node cell.
+	var nodes := HBoxContainer.new()
+	nodes.add_theme_constant_override("separation", 0)
+	nodes.alignment = BoxContainer.ALIGNMENT_CENTER
+	v.add_child(nodes)
+	for i in 12:
+		var cell := VBoxContainer.new()
+		cell.custom_minimum_size = Vector2(62, 0)
+		cell.add_theme_constant_override("separation", 0)
+		nodes.add_child(cell)
+		var mark := "●" if i < 3 else ("◉" if i == 3 else "○")
+		var nl := make_label(cell, mark, 30, teal if i == 3 else cream, Vector2.ZERO,
+			HORIZONTAL_ALIGNMENT_CENTER)
+		nl.custom_minimum_size = Vector2(62, 0)
+		var num := make_label(cell, str(i + 1), 16, brass, Vector2.ZERO,
+			HORIZONTAL_ALIGNMENT_CENTER)
+		num.custom_minimum_size = Vector2(62, 0)
+	var cols := HBoxContainer.new()
+	cols.add_theme_constant_override("separation", 36)
+	v.add_child(cols)
+	var left := VBoxContainer.new()
+	left.add_theme_constant_override("separation", 8)
+	cols.add_child(left)
+	make_label(left, "REFITS — press 1–6 to buy with stamps", 22, brass, Vector2.ZERO)
+	for i in 6:
+		var r: Array = REFITS[i]
+		var state := "FITTED" if owned[i] else "%d stamps" % int(r[1])
+		var col := teal if owned[i] else cream
+		grid_row(left, [str(i + 1), String(r[0]), state], [28, 210, 150], 24, col)
+	var side := VBoxContainer.new()
+	side.add_theme_constant_override("separation", 8)
+	cols.add_child(side)
+	make_label(side, "AIRFRAME", 22, brass, Vector2.ZERO)
+	grid_row(side, ["Wing", "100%"], [120, 90], 22, cream)
+	grid_row(side, ["Engine", "100%"], [120, 90], 22, cream)
+	grid_row(side, ["Belly", "96%"], [120, 90], 22, cream)
+	grid_row(side, ["Fuel", "84%"], [120, 90], 22, cream)
+	make_label(side, "NEXT FRONT", 22, brass, Vector2.ZERO)
+	make_label(side, "Front II rain, crosswind", 20, teal, Vector2.ZERO)
+	make_label(side, "gusting off the fjord wall.", 20, teal, Vector2.ZERO)
+	make_label(v, "18 refits across 6 airframe systems · Enter — fly sortie 4, stage 2",
+		19, cream, Vector2.ZERO, HORIZONTAL_ALIGNMENT_CENTER)
+
+func build_manifest_ui(cream: Color, brass: Color, teal: Color) -> void:
+	for k in ["alt", "objective", "airframe"]:
+		hud_labels[k].get_parent().get_parent().visible = false
+	hud_labels["route"].visible = false
+	var v := big_panel(Vector2(240, 70), Vector2(800, 580))
+	make_label(v, "MANIFEST — SORTIE 4, STAGE 1", 34, brass, Vector2.ZERO,
+		HORIZONTAL_ALIGNMENT_CENTER)
+	var cols := HBoxContainer.new()
+	cols.add_theme_constant_override("separation", 30)
+	v.add_child(cols)
+	var left := VBoxContainer.new()
+	left.add_theme_constant_override("separation", 10)
+	cols.add_child(left)
+	var rows := [
+		["Sky-gates threaded", "7 / 8"],
+		["Best combo", "x4"],
+		["Rescue pod splash", "6.2 m from buoy"],
+		["Landing", "lit strip, centred"],
+		["Airframe", "wing 100 · engine 100 · belly 96"],
+		["Fuel remaining", "41%"],
+		["Stamps earned", "+85"],
+		["Feats unlocked", "11 / 24"],
+	]
+	for row in rows:
+		grid_row(left, [row[0], row[1]], [215, 300], 24, cream)
+	var stamp := VBoxContainer.new()
+	stamp.add_theme_constant_override("separation", 4)
+	cols.add_child(stamp)
+	make_label(stamp, "✦", 40, brass, Vector2.ZERO, HORIZONTAL_ALIGNMENT_CENTER)
+	make_label(stamp, "GRADE", 22, brass, Vector2.ZERO, HORIZONTAL_ALIGNMENT_CENTER)
+	make_label(stamp, "S", 92, teal, Vector2.ZERO, HORIZONTAL_ALIGNMENT_CENTER)
+	make_label(stamp, "ledger balanced", 17, cream, Vector2.ZERO,
+		HORIZONTAL_ALIGNMENT_CENTER)
+	make_label(v, "Enter — fly sortie 4, stage 2", 20, brass, Vector2.ZERO,
+		HORIZONTAL_ALIGNMENT_CENTER)
+
+func bar_text(label: String, frac: float) -> String:
+	var filled := int(round(clampf(frac, 0.0, 1.0) * 6.0))
+	return "%-7s %s%s  %d%%" % [label, "●".repeat(filled), "○".repeat(6 - filled), int(frac * 100.0)]
+
+func refresh_hud() -> void:
+	if hud_labels.is_empty():
+		return
+	var alt_ft := int(pos.y * 18.0)
+	var spd_kt := int(speed * 2.2)
+	var hdg := int(fposmod(rad_to_deg(-yaw), 360.0))
+	hud_labels["alt"].text = "ALT %04d ft" % alt_ft
+	hud_labels["spd"].text = "SPD %d kt   HDG %03d°" % [spd_kt, hdg]
+	hud_labels["vs"].text = "V/S %+.1f m/s" % (sin(pitch) * speed * 0.36)
+	hud_labels["fuel"].text = bar_text("FUEL", fuel / 100.0)
+	hud_labels["wing"].text = bar_text("WING", damage["wing"] / 100.0)
+	hud_labels["engine"].text = bar_text("ENGINE", damage["engine"] / 100.0)
+	hud_labels["belly"].text = bar_text("BELLY", damage["belly"] / 100.0)
+	if gate_idx < 8:
+		var d := int(pos.distance_to(gate_pos(gate_idx)))
+		hud_labels["objective"].text = "Sky-gate %d/8 · %d m" % [gate_idx + 1, d]
+	else:
+		hud_labels["objective"].text = "Drop the pod · strip ahead"
+	hud_labels["subobjective"].text = "combo x%d · stamps %d · Front %s — %s" % [
+		combo, stamps, ["I", "II", "III", "IV"][(sortie - 1) / 3], FRONTS[(sortie - 1) / 3]]
+	hud_labels["message"].text = message
+	var route := ""
+	for i in 8:
+		route += ("● " if i < gates_hit else ("◉ " if i == gate_idx else "○ "))
+	route += " DROP ○  STRIP ○"
+	hud_labels["route"].text = route
+	hud_labels["route"].visible = mode == "fly"
+	if gauges and gauges.visible:
+		gauges.values = [speed / 95.0, pos.y / 110.0, fposmod(-yaw, TAU) / TAU,
+			0.5 + sin(pitch) * 0.9, fuel / 100.0, throttle]
+		gauges.readouts = ["%d kt" % spd_kt, "%d ft" % alt_ft, "%03d°" % hdg,
+			"%+.1f" % (sin(pitch) * speed * 0.36), "%d%%" % int(fuel),
+			"%d" % int(throttle * 36.0)]
+		gauges.queue_redraw()
+
+# ---------- flight ----------
+func apply_mode_pose() -> void:
+	# Deterministic hero poses for screenshots; fly mode starts the same way.
+	match mode:
+		"cover":
+			pos = Vector3(-6, 47, -330)
+			yaw = deg_to_rad(4)
+			pitch = 0.04
+			roll = deg_to_rad(-9)
+			message = ""
+		"cockpit":
+			pos = Vector3(4, 52, -470)
+			yaw = deg_to_rad(-3)
+			pitch = 0.02
+			roll = deg_to_rad(5)
+			gate_idx = 3
+			gauges.visible = true
+			message = ""
+		"chart", "manifest":
+			pos = Vector3(0, 58, -300)
+			yaw = 0.0
+			pitch = 0.0
+			roll = deg_to_rad(-4)
+		_:
+			pos = Vector3(0, 46, 60)
+	sync_plane_camera(0.0)
+	refresh_hud()
+
+func forward_vec() -> Vector3:
+	return Vector3(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
+
+func step_flight(dt: float, inp: Dictionary) -> void:
+	# inp: pitch (-1..1), roll, throttle_delta, drop (bool)
+	pitch = clampf(pitch + float(inp.get("pitch", 0.0)) * 0.55 * dt, -0.42, 0.42)
+	var target_roll := float(inp.get("roll", 0.0)) * 0.85
+	roll = lerpf(roll, target_roll, minf(1.0, dt * 3.2))
+	yaw -= sin(roll) * 0.85 * dt * (62.0 / maxf(speed, 20.0))
+	throttle = clampf(throttle + float(inp.get("throttle_delta", 0.0)) * dt, 0.15, 1.0)
+	var target_speed := 34.0 + throttle * 58.0 - sin(pitch) * 26.0
+	speed = lerpf(speed, target_speed, minf(1.0, dt * 0.7))
+	# Thermal columns near gates 2 and 5 lift the plane and sip less fuel.
+	var in_thermal := false
+	for ti in [1, 4]:
+		var gp := gate_pos(ti)
+		if Vector2(pos.x - gp.x, pos.z - gp.z).length() < 55.0:
+			in_thermal = true
+	pos += forward_vec() * speed * dt
+	if in_thermal:
+		pos.y += 7.5 * dt
+	fuel = maxf(0.0, fuel - dt * (0.30 + throttle * 0.45) * (0.4 if in_thermal else 1.0))
+	if fuel <= 0.0:
+		pitch = maxf(pitch - dt * 0.2, -0.3)
+	# Terrain / water contact = damage, bounce back up.
+	var ground := maxf(terrain_h(pos.x, pos.z), 0.0)
+	if pos.y < ground + 4.0:
+		pos.y = ground + 4.0
+		pitch = absf(pitch) * 0.6 + 0.08
+		damage["belly"] = maxf(0.0, damage["belly"] - 9.0)
+		damage["wing"] = maxf(0.0, damage["wing"] - 4.0)
+		combo = 1
+		show_message("Scraped the fjord — belly damage")
+	# Gate threading.
+	if gate_idx < 8:
+		var gp := gate_pos(gate_idx)
+		if pos.distance_to(gp) < 15.5:
+			gates_hit += 1
+			combo = mini(combo + 1, 8)
+			stamps += 10 * combo
+			show_message("Gate threaded — combo x%d" % combo)
+			gate_idx += 1
+		elif pos.z < gp.z - 30.0:
+			combo = 1
+			show_message("Gate missed — combo lost")
+			gate_idx += 1
+	# Pod drop: ballistic fall with wind drift, splash scored by metres.
+	if bool(inp.get("drop", false)) and pod_state == "aboard":
+		pod_state = "falling"
+		pod_pos = pos + Vector3(0, -3, 0)
+		pod_vel = forward_vec() * speed * 0.92
+		pod_node.visible = false
+		show_message("Pod away")
+	if pod_state == "falling":
+		pod_vel.y -= 22.0 * dt
+		pod_vel.x += 3.2 * dt  # monsoon crosswind
+		pod_pos += pod_vel * dt
+		if pod_pos.y <= 1.0:
+			pod_state = "splashed"
+			pod_score = Vector2(pod_pos.x - buoy_pos().x, pod_pos.z - buoy_pos().z).length()
+			stamps += maxi(0, 60 - int(pod_score))
+			show_message("Pod splash %.1f m from buoy" % pod_score)
+	# Landing on the lit strip ends the stage.
+	var sp := strip_pos()
+	if not landed and absf(pos.x - sp.x) < 15.0 and absf(pos.z - sp.z) < 105.0 and pos.y < 9.0:
+		landed = true
+		stamps += 40
+		show_message("Down on the lit strip — manifest graded")
+		pos.y = 9.0
+		speed = maxf(speed - dt * 30.0, 12.0)
+	time += dt
+	if message_t > 0.0:
+		message_t -= dt
+		if message_t <= 0.0:
+			message = ""
+
+func show_message(text: String) -> void:
+	message = text
+	message_t = 3.2
+
+func sync_plane_camera(dt: float) -> void:
+	plane.position = pos
+	plane.rotation = Vector3(-pitch, yaw, roll)
+	for p in props:
+		p.rotate_z(dt * (14.0 + throttle * 46.0))
+	var rain := get_node_or_null("Rain")
+	if rain:
+		rain.position = pos + Vector3(0, 42, -60)
+	if mode == "cockpit":
+		camera.position = pos + Vector3(0, 2.7, -0.6).rotated(Vector3.UP, yaw)
+		camera.rotation = Vector3(-pitch * 0.8 - 0.04, yaw, roll * 0.55)
+		plane.visible = true
+		if canopy_node:
+			canopy_node.visible = false
+	else:
+		plane.visible = true
+		if canopy_node:
+			canopy_node.visible = true
+		var back := Vector3(sin(yaw), 0, cos(yaw))
+		var cam_target := pos + back * 23.0 + Vector3(0, 6.5, 0)
+		if dt <= 0.0:
+			camera.position = cam_target
+		else:
+			camera.position = camera.position.lerp(cam_target, minf(1.0, dt * 4.5))
+		camera.look_at(pos + forward_vec() * 90.0 + Vector3(0, 2, 0), Vector3.UP)
+		camera.rotation.z += roll * 0.35
+
+func _process(dt: float) -> void:
+	frames += 1
+	if mode in ["cover", "chart", "manifest"]:
+		# Gentle idle drift so the hero shot lives; props spin, rain falls.
+		time += dt
+		roll = sin(time * 0.5) * 0.10
+		pos.y += sin(time * 0.8) * dt * 1.2
+		sync_plane_camera(0.0)
+	elif mode == "cockpit":
+		time += dt
+		sync_plane_camera(0.0)
+		refresh_hud()
+	else:
+		var inp := {
+			"pitch": (1.0 if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP) else 0.0)
+				- (1.0 if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN) else 0.0),
+			"roll": (1.0 if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT) else 0.0)
+				- (1.0 if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT) else 0.0),
+			"throttle_delta": (0.6 if Input.is_key_pressed(KEY_SHIFT) else 0.0)
+				- (0.6 if Input.is_key_pressed(KEY_CTRL) else 0.0),
+			"drop": Input.is_key_pressed(KEY_SPACE),
+		}
+		step_flight(dt, inp)
+		sync_plane_camera(dt)
+		refresh_hud()
+	if shot_path != "" and frames == 28:
+		await RenderingServer.frame_post_draw
+		var img := get_viewport().get_texture().get_image()
+		img.save_jpg(shot_path, 0.88)
+		print("SHOT SAVED ", shot_path, " ", img.get_width(), "x", img.get_height())
+		get_tree().quit()
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo:
+		match event.keycode:
+			KEY_C:
+				mode = "cockpit" if mode != "cockpit" else "fly"
+				gauges.visible = mode == "cockpit"
+			KEY_ENTER, KEY_KP_ENTER:
+				if mode in ["cover", "chart", "manifest"]:
+					mode = "fly"
+					pos = Vector3(0, 46, 60)
+					gate_idx = 0
+					gates_hit = 0
+			KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6:
+				var i: int = event.keycode - KEY_1
+				if mode == "chart" and not owned[i] and stamps >= int(REFITS[i][1]):
+					stamps -= int(REFITS[i][1])
+					owned[i] = true
+					show_message("Fitted: " + String(REFITS[i][0]))
+					refresh_hud()
+
+# ---------- deterministic autopilot proof ----------
+func run_simtest() -> void:
+	mode = "fly"
+	pos = Vector3(0, 50, 80)
+	gate_idx = 0
+	gates_hit = 0
+	combo = 1
+	fuel = 100.0
+	var dt := 1.0 / 60.0
+	var dropped := false
+	for step in 60 * 150:
+		var target: Vector3
+		if gate_idx < 8:
+			target = gate_pos(gate_idx)
+		elif pod_state == "aboard":
+			target = buoy_pos() + Vector3(-8, 42, 260)
+		else:
+			target = strip_pos() + Vector3(0, 7, 40)
+		var to := target - pos
+		var want_yaw := atan2(-to.x, -to.z)
+		var yaw_err := wrapf(want_yaw - yaw, -PI, PI)
+		var want_pitch := clampf(asin(clampf(to.normalized().y, -1, 1)), -0.35, 0.35)
+		var inp := {
+			"pitch": clampf((want_pitch - pitch) * 4.5, -1, 1),
+			"roll": clampf(-yaw_err * 3.6, -1, 1),
+			"throttle_delta": 0.0,
+			"drop": false,
+		}
+		throttle = 0.78
+		if gate_idx >= 8 and pod_state == "aboard" and not dropped:
+			# Release when the ballistic arc lands near the buoy.
+			var fall_t := sqrt(2.0 * maxf(pos.y - 1.0, 1.0) / 22.0)
+			var land := pos + forward_vec() * speed * 0.92 * fall_t
+			land.x += 1.6 * fall_t * fall_t
+			if Vector2(land.x - buoy_pos().x, land.z - buoy_pos().z).length() < 14.0:
+				inp["drop"] = true
+				dropped = true
+		step_flight(dt, inp)
+		if step % 600 == 0:
+			print("  t=", step/60, " pos=", pos, " gate=", gate_idx, " yaw=", snappedf(rad_to_deg(yaw),1), " pitch=", snappedf(rad_to_deg(pitch),1), " spd=", snappedf(speed,1))
+		if pos.z < strip_pos().z - 60.0:
+			break
+	print("SIMTEST gates=", gates_hit, "/8 combo=", combo, " stamps=", stamps,
+		" fuel=", snappedf(fuel, 0.1), " pod=", pod_state,
+		" pod_m=", snappedf(pod_score, 0.1),
+		" damage=", damage, " end_pos=", pos)
+	if gates_hit >= 6 and pod_state == "splashed" and fuel > 0.0:
+		print("SIMTEST PASS")
+	else:
+		print("SIMTEST FAIL")
+	get_tree().quit()
