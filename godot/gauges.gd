@@ -60,12 +60,23 @@ func _draw() -> void:
 			Color(0.82, 0.92, 1.0, drng.randf_range(0.14, 0.32)), 1.6)
 		draw_circle(Vector2(dx + ln * 0.55, dy + ln), drng.randf_range(1.4, 2.6),
 			Color(0.88, 0.95, 1.0, 0.5))
-	# Prop blur discs + cowling humps low in the windscreen corners.
+	# Cowling humps low in the windscreen corners (no prop ghost circles:
+	# panel rev6/rev7 read the blur discs as artefacts on the glass).
 	for px in [w * 0.255, w * 0.745]:
-		draw_circle(Vector2(px, dash_top - 30.0), 56.0, Color(0.85, 0.90, 0.95, 0.05))
-		draw_arc(Vector2(px, dash_top - 30.0), 56.0, PI, TAU, 36,
-			Color(1.0, 0.82, 0.5, 0.18), 3.0)
-		draw_circle(Vector2(px, dash_top - 30.0), 6.0, Color(0.85, 0.62, 0.28, 0.7))
+		var hump := PackedVector2Array()
+		for k in 17:
+			var fx := float(k) / 16.0
+			hump.append(Vector2(px - 74.0 + fx * 148.0,
+				dash_top + 6.0 - 34.0 * sin(fx * PI)))
+		hump.append(Vector2(px + 74.0, dash_top + 6.0))
+		hump.append(Vector2(px - 74.0, dash_top + 6.0))
+		draw_colored_polygon(hump, Color(0.07, 0.12, 0.22, 0.98))
+		for k in 16:
+			var fx0 := float(k) / 16.0
+			var fx1 := float(k + 1) / 16.0
+			draw_line(Vector2(px - 74.0 + fx0 * 148.0, dash_top + 6.0 - 34.0 * sin(fx0 * PI)),
+				Vector2(px - 74.0 + fx1 * 148.0, dash_top + 6.0 - 34.0 * sin(fx1 * PI)),
+				Color(1.0, 0.82, 0.5, 0.55), 2.5)
 	# Glare shield: sloped brow over the panel, catching a warm top edge.
 	draw_colored_polygon(PackedVector2Array([
 		Vector2(0, dash_top + 6), Vector2(190, dash_top - 26),
@@ -118,8 +129,10 @@ func _draw() -> void:
 					Color(0.95, 0.85, 0.62), 3.0 if major else 1.5)
 			for card in [["N", 0.0], ["E", 0.25], ["S", 0.5], ["W", 0.75]]:
 				var a := -PI / 2.0 + TAU * float(card[1])
-				var p := c + Vector2(cos(a), sin(a)) * r * 0.46
+				var p := c + Vector2(cos(a), sin(a)) * r * 0.62
 				var txt: String = card[0]
+				if txt == "N":
+					p.x += 15.0
 				var ts := font.get_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 17)
 				draw_string(font, p + Vector2(-ts.x * 0.5, ts.y * 0.36), txt,
 					HORIZONTAL_ALIGNMENT_LEFT, -1, 17,

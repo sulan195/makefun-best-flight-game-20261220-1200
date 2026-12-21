@@ -79,7 +79,7 @@ var hud_labels := {}
 var hud_panels := {}
 var splash_rings: Array = []
 var lightning_light: OmniLight3D
-var storm_glow_mat: StandardMaterial3D
+var storm_glow_mats: Array = []
 var gauges: Control
 var canopy_node: Node3D
 var ui_root: CanvasLayer
@@ -171,8 +171,8 @@ func _ready() -> void:
 func build_world() -> void:
 	# Sky: blue-hour gradient, warm horizon band, teal zenith.
 	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.015, 0.05, 0.18)
-	sky_mat.sky_horizon_color = Color(0.20, 0.38, 0.50)
+	sky_mat.sky_top_color = Color(0.010, 0.035, 0.14)
+	sky_mat.sky_horizon_color = Color(0.17, 0.35, 0.47)
 	sky_mat.sky_curve = 0.14
 	sky_mat.sky_energy_multiplier = 0.95
 	sky_mat.ground_bottom_color = Color(0.03, 0.07, 0.13)
@@ -185,10 +185,10 @@ func build_world() -> void:
 	env.background_mode = Environment.BG_SKY
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = 0.78
+	env.ambient_light_energy = 0.98
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.fog_enabled = true
-	env.fog_light_color = Color(0.20, 0.34, 0.47)
+	env.fog_light_color = Color(0.22, 0.38, 0.50)
 	env.fog_light_energy = 0.9
 	env.fog_density = 0.00105
 	env.fog_height = 26.0
@@ -198,9 +198,9 @@ func build_world() -> void:
 	env.glow_intensity = 0.38
 	env.glow_strength = 0.75
 	env.adjustment_enabled = true
-	env.adjustment_brightness = 1.0
+	env.adjustment_brightness = 0.99
 	env.adjustment_contrast = 1.05
-	env.adjustment_saturation = 1.12
+	env.adjustment_saturation = 1.07
 	var we := WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
@@ -208,17 +208,23 @@ func build_world() -> void:
 	# Moonlight key + warm fill from the horizon.
 	var moon := DirectionalLight3D.new()
 	moon.light_color = Color(0.82, 0.88, 1.0)
-	moon.light_energy = 0.85
+	moon.light_energy = 1.02
 	moon.shadow_enabled = true
-	moon.shadow_blur = 2.6
-	moon.shadow_opacity = 0.52
+	moon.shadow_blur = 7.0
+	moon.shadow_opacity = 0.22
+	moon.directional_shadow_max_distance = 900.0
 	moon.rotation_degrees = Vector3(-38, -32, 0)
 	add_child(moon)
 	var fill := DirectionalLight3D.new()
 	fill.light_color = Color(1.0, 0.72, 0.45)
-	fill.light_energy = 0.30
+	fill.light_energy = 0.44
 	fill.rotation_degrees = Vector3(-8, 155, 0)
 	add_child(fill)
+	var wall_fill := DirectionalLight3D.new()
+	wall_fill.light_color = Color(0.66, 0.78, 0.96)
+	wall_fill.light_energy = 0.52
+	wall_fill.rotation_degrees = Vector3(-24, 118, 0)
+	add_child(wall_fill)
 
 	camera = Camera3D.new()
 	camera.fov = 62.0
@@ -230,6 +236,7 @@ func build_world() -> void:
 	build_aurora()
 	build_stars_moon()
 	build_towns()
+	build_warm_reflections()
 	build_gates()
 	build_strip_buoy()
 	build_rain()
@@ -262,7 +269,7 @@ func build_terrain() -> void:
 			verts.append(Vector3(x, h, z))
 			var hx: float = heights[j][mini(i + 1, nx)] - heights[j][maxi(i - 1, 0)]
 			var hz: float = heights[mini(j + 1, nz)][i] - heights[maxi(j - 1, 0)][i]
-			normals.append(Vector3(-hx * 2.2, 42.0, hz * 2.2).normalized())
+			normals.append(Vector3(-hx * 2.2, 20.0, hz * 2.2).normalized())
 			colors.append(terrain_color(h, x, z))
 	for j in nz:
 		for i in nx:
@@ -289,22 +296,47 @@ func terrain_color(h: float, x: float, z: float) -> Color:
 	var n := 0.5 + 0.5 * sin(x * 0.05 + z * 0.037) * sin(z * 0.021 - x * 0.013)
 	var grain := 0.5 + 0.5 * sin(x * 0.55 + sin(z * 0.31) * 3.0) * sin(z * 0.47 - x * 0.19)
 	n = clampf(n * 0.72 + grain * 0.38, 0.0, 1.0)
-	var strata := 0.88 + 0.12 * sin(h * 0.55 + x * 0.03 + sin(z * 0.05) * 2.0)
+	# Stepped sedimentary bands (panel rev4: strata invisible). Band edges are
+	# warped by z so they follow the wall instead of ruling straight lines.
+	# Irregular sedimentary bands (rev5 panel: snow bands read as map contours).
+	# Thickness breathes along the wall, edges warp hard, amplitude fades in
+	# and out in patches, and alternate beds shift warm/cool like real rock.
+	var band_freq := 0.105 + 0.055 * (0.5 + 0.5 * sin(z * 0.0041 + x * 0.0019))
+	var band_phase := h * band_freq + sin(z * 0.016 + x * 0.008) * 1.7 \
+		+ sin(z * 0.0037 - x * 0.0026) * 2.3
+	var band_f := band_phase - floorf(band_phase)
+	var band_step := smoothstep(0.02, 0.20, band_f) * (1.0 - smoothstep(0.80, 0.98, band_f))
+	var patch := smoothstep(0.30, 0.78,
+		0.5 + 0.5 * sin(z * 0.0063 + sin(x * 0.004) * 2.0) * sin(x * 0.0051 - z * 0.0022))
+	var strata := 1.0 + (band_step - 0.46) * 0.36 * patch
+	var bed_tint := Color(0.30, 0.34, 0.42).lerp(Color(0.42, 0.36, 0.30),
+		smoothstep(0.25, 0.75, 0.5 + 0.5 * sin(band_phase * PI)))
+	# Dark gully streaks running down the wall.
+	var gully := smoothstep(0.68, 0.95, 0.5 + 0.5 * sin(x * 0.85 + sin(z * 0.20) * 5.0 + h * 0.04))
 	var scree := 0.5 + 0.5 * sin(x * 1.7 + sin(z * 1.3) * 4.0) * sin(z * 1.9 - x * 0.8)
 	if h < 1.4:
 		# Foam-laced shoreline where the fjord wall meets the water.
-		var foam := clampf(scree * 1.15 - absf(h - 0.2) * 0.55, 0.0, 1.0)
-		return Color(0.10, 0.23, 0.24).lerp(Color(0.78, 0.86, 0.86), foam * 0.45)
+		# Low-frequency wash only: grain here speckled at close range (rev5).
+		var ns := 0.5 + 0.5 * sin(x * 0.021 + z * 0.017) * sin(z * 0.013 - x * 0.009)
+		var foam := clampf(ns * 1.15 - absf(h - 0.2) * 0.42, 0.0, 1.0)
+		return Color(0.12, 0.25, 0.26).lerp(Color(0.60, 0.68, 0.68), foam * 0.30)
 	if h < 4.0:
 		return Color(0.13, 0.27, 0.25).lerp(Color(0.30, 0.38, 0.34), scree)
+	var side_lift := 1.13 if x < 0.0 else 1.0
 	if h < 26.0:
-		return Color(0.06, 0.24, 0.18).lerp(Color(0.12, 0.34, 0.22), n)
+		return Color(0.09, 0.30, 0.22).lerp(Color(0.17, 0.42, 0.27), n) * lerpf(1.0, strata, 0.35) * side_lift
 	if h < 62.0:
-		return Color(0.13, 0.32, 0.25).lerp(Color(0.24, 0.36, 0.32), n)
+		var slope := Color(0.22, 0.44, 0.34).lerp(Color(0.40, 0.52, 0.44), n)
+		slope = slope.lerp(bed_tint, patch * 0.30)
+		return slope.lerp(Color(0.25, 0.31, 0.38), gully * 0.30) * lerpf(1.0, strata, 0.7) * side_lift
 	if h < 105.0:
-		var rock := Color(0.24, 0.29, 0.37).lerp(Color(0.47, 0.49, 0.52), n)
-		return rock.lerp(Color(0.16, 0.20, 0.26), scree * 0.45) * strata
-	return Color(0.60, 0.67, 0.78).lerp(Color(0.86, 0.87, 0.89), n) * strata
+		var rock := Color(0.30, 0.37, 0.48).lerp(Color(0.52, 0.56, 0.60), n)
+		rock = rock.lerp(bed_tint, patch * 0.45)
+		return rock.lerp(Color(0.28, 0.34, 0.43), maxf(scree * 0.35, gully * 0.5)) * strata * side_lift
+	# Snowfield broken by dark rock outcrops and gullies, never a smooth blob.
+	var snow := Color(0.46, 0.56, 0.72).lerp(Color(0.70, 0.77, 0.85), n)
+	snow = snow.lerp(Color(0.20, 0.25, 0.33), smoothstep(0.60, 0.88, grain) * 0.46)
+	return snow.lerp(Color(0.27, 0.34, 0.43), gully * 0.34) * lerpf(1.0, strata, 0.32) * side_lift
 
 func build_water() -> void:
 	var pm := PlaneMesh.new()
@@ -319,32 +351,52 @@ varying float vdist;
 void vertex() {
 	wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	vdist = length((MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz);
-	VERTEX.y += sin(wp.z * 0.11 + wp.x * 0.23 + TIME * 1.3) * 0.16
-		+ sin(wp.z * 0.031 - TIME * 0.7) * 0.22;
+	VERTEX.y += sin(wp.z * 0.09 + wp.x * 0.31 + TIME * 1.1) * 0.10
+		+ sin(wp.z * 0.027 - wp.x * 0.05 - TIME * 0.6) * 0.14
+		+ sin((wp.x + wp.z) * 0.043 + TIME * 0.8) * 0.08;
 }
 float hash(vec2 q) { return fract(sin(dot(q, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 q) {
+	vec2 i = floor(q);
+	vec2 f = fract(q);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+		mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float fbm(vec2 q) {
+	return vnoise(q) * 0.55 + vnoise(q * 2.13 + 7.3) * 0.30
+		+ vnoise(q * 4.71 + 3.1) * 0.15;
+}
 void fragment() {
-	float band = sin(wp.z * 0.16 + sin(wp.x * 0.09) * 2.4 + TIME * 0.9) * 0.5 + 0.5;
-	float chop = sin(wp.x * 0.55 + wp.z * 0.34 + TIME * 1.7) * 0.5 + 0.5;
-	vec2 cell = floor(wp.xz * vec2(1.5, 3.6));
-	float spark = step(0.965, hash(cell + floor(TIME * 2.0)))
-		* smoothstep(70.0, 0.0, abs(wp.x - 26.0))
+	// Domain-warped value noise: no sine stripes, no hash stipple (rev4 panel).
+	// Dark desaturated monsoon slate (rev5 panel: bright saturated blotches).
+	// Large-scale variation is kept faint; the readable structure is small
+	// wind-driven wave crests stretched across the channel, travelling -z.
+	float n1 = fbm(wp.xz * vec2(0.016, 0.011) + vec2(TIME * 0.012, TIME * 0.020));
+	float n2 = fbm(wp.xz * vec2(0.09, 0.06) + vec2(n1 * 2.4 - TIME * 0.030, n1 * 1.7));
+	vec3 deep = vec3(0.011, 0.070, 0.100);
+	vec3 lift = vec3(0.032, 0.140, 0.180);
+	vec3 col = mix(deep, lift, clamp(n1 * 0.42 + n2 * 0.30 - 0.04, 0.0, 1.0));
+	float chop = fbm(vec2(wp.x * 0.13 + n2 * 1.6, wp.z * 0.42 - TIME * 0.55));
+	float crest = smoothstep(0.60, 0.86, chop);
+	col += vec3(0.13, 0.19, 0.21) * crest * 0.70;
+	float trough = smoothstep(0.42, 0.16, chop);
+	col *= 1.0 - trough * 0.22;
+	float spark = smoothstep(0.80, 0.96, fbm(wp.xz * vec2(0.85, 1.5) + vec2(TIME * 0.30, 0.0)))
+		* smoothstep(80.0, 0.0, abs(wp.x - 26.0))
 		* smoothstep(45.0, 170.0, vdist) * smoothstep(1100.0, 420.0, vdist);
-	vec3 deep = vec3(0.020, 0.155, 0.275);
-	vec3 lift = vec3(0.045, 0.27, 0.39);
-	vec3 col = mix(deep, lift, band * 0.30 + chop * 0.20);
-	col += vec3(0.50, 0.62, 0.72) * spark * 0.40;
-	// Aurora sheen breathing on the channel centre.
-	float sheen = smoothstep(95.0, 0.0, abs(wp.x + sin(wp.z * 0.02) * 18.0));
-	col += vec3(0.05, 0.30, 0.20) * sheen * (0.25 + 0.45 * band);
-	// Foam lace along both shorelines, broken by chop noise.
-	float shore = smoothstep(122.0, 106.0, abs(wp.x)) * smoothstep(88.0, 102.0, abs(wp.x));
-	float lace = step(0.42, hash(floor(wp.xz * vec2(0.9, 2.2)) + floor(TIME * 1.5)));
-	col = mix(col, vec3(0.72, 0.82, 0.84), shore * lace * 0.30);
+	col += vec3(0.38, 0.47, 0.55) * spark * 0.20;
+	// Aurora sheen breathing on the channel centre, broken by the same noise.
+	float sheen = smoothstep(95.0, 0.0, abs(wp.x + (n1 - 0.5) * 46.0));
+	col += vec3(0.04, 0.24, 0.16) * sheen * (0.12 + 0.34 * n2);
+	// Continuous foam wash along both shorelines, feathered by noise.
+	float shore = smoothstep(124.0, 108.0, abs(wp.x)) * smoothstep(86.0, 101.0, abs(wp.x));
+	float wash = smoothstep(0.26, 0.88, fbm(wp.xz * vec2(0.10, 0.055) + vec2(0.0, TIME * 0.035)));
+	col = mix(col, vec3(0.62, 0.71, 0.73), shore * wash * 0.48);
 	ALBEDO = col;
-	ROUGHNESS = 0.52;
-	SPECULAR = 0.12;
-	EMISSION = col * 0.38;
+	ROUGHNESS = 0.58;
+	SPECULAR = 0.08;
+	EMISSION = col * 0.22;
 }
 """
 	var sm := ShaderMaterial.new()
@@ -353,7 +405,7 @@ void fragment() {
 	# Sparse moon-glitter dashes, short and dim so they never read as rules.
 	var lm := StandardMaterial3D.new()
 	lm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	lm.albedo_color = Color(0.75, 0.88, 0.95, 0.10)
+	lm.albedo_color = Color(0.70, 0.82, 0.90, 0.055)
 	lm.emission_enabled = true
 	lm.emission = Color(0.7, 0.85, 0.95)
 	lm.emission_energy_multiplier = 0.4
@@ -384,7 +436,7 @@ void fragment() {
 	float vert = smoothstep(0.0, 0.35, UV.y) * smoothstep(1.0, 0.45, UV.y);
 	vec3 col = mix(vec3(0.10, 0.95, 0.62), vec3(0.35, 0.55, 1.0), UV.y);
 	ALBEDO = col;
-	ALPHA = vert * (0.26 + 0.42 * band);
+	ALPHA = vert * (0.28 + 0.44 * band) * smoothstep(0.0, 0.28, UV.x) * smoothstep(1.0, 0.72, UV.x);
 	EMISSION = col * 1.6;
 }
 """
@@ -395,7 +447,7 @@ void fragment() {
 		sm.shader = shader
 		sm.set_shader_parameter("phase", float(k) * 2.1)
 		var mi := add_mesh(self, quad, sm,
-			Vector3(-150 + k * 160, 320 + k * 60, -1400 - k * 240),
+			Vector3(-150 + k * 160, 410 + k * 70, -1550 - k * 240),
 			Vector3(deg_to_rad(-16), deg_to_rad(4 - k * 5), deg_to_rad(-7 + k * 4)))
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
@@ -428,16 +480,16 @@ void fragment() {
 """
 	var moon_mat := ShaderMaterial.new()
 	moon_mat.shader = moon_shader
-	var moon := add_mesh(self, sphere(82), moon_mat, Vector3(780, 650, -2300))
+	var moon := add_mesh(self, sphere(42), moon_mat, Vector3(900, 760, -2300))
 	moon.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var halo_mat := StandardMaterial3D.new()
 	halo_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	halo_mat.albedo_color = Color(0.82, 0.88, 0.98, 0.10)
+	halo_mat.albedo_color = Color(0.82, 0.88, 0.98, 0.05)
 	halo_mat.emission_enabled = true
 	halo_mat.emission = Color(0.75, 0.84, 0.98)
 	halo_mat.emission_energy_multiplier = 0.5
 	halo_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	var halo := add_mesh(self, sphere(128), halo_mat, Vector3(780, 650, -2320))
+	var halo := add_mesh(self, sphere(68), halo_mat, Vector3(900, 760, -2320))
 	halo.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 func build_towns() -> void:
@@ -489,7 +541,7 @@ func build_towns() -> void:
 			add_mesh(self, cyl(0.1, w * 0.72, 3.2), roof_mat,
 				Vector3(x, h + hh + 1.4, z), Vector3(0, PI / 4, 0))
 			for wn in 3:
-				add_mesh(self, box(Vector3(0.2, 1.7, 1.35)), win_mat,
+				add_mesh(self, box(Vector3(0.25, 2.1, 1.7)), win_mat,
 					Vector3(x - side * (w * 0.5 + 0.12), h + 2.0 + wn * 1.9,
 						z + rng.randf_range(-w * 0.3, w * 0.3)))
 			add_mesh(self, sphere(0.42), win_mat,
@@ -559,6 +611,34 @@ func build_towns() -> void:
 		Vector3(deg_to_rad(90), 0, deg_to_rad(78)))
 	core_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
+func build_warm_reflections() -> void:
+	# Elongated amber light streaks under lanterns/strip/lighthouse so the
+	# water carries warm reflections, not only aurora sheen (panel rev8).
+	var rm := StandardMaterial3D.new()
+	rm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	rm.albedo_color = Color(1.0, 0.62, 0.26, 0.16)
+	rm.emission_enabled = true
+	rm.emission = Color(1.0, 0.58, 0.22)
+	rm.emission_energy_multiplier = 0.9
+	rm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var rrng := RandomNumberGenerator.new()
+	rrng.seed = 20261225
+	var spots: Array = []
+	for k in 11:
+		spots.append(Vector3(-16.5, 0.36, -2220.0 - k * 20.0))
+		spots.append(Vector3(16.5, 0.36, -2220.0 - k * 20.0))
+	spots.append(Vector3(96, 0.36, -760))
+	for cluster in 14:
+		var side := 1.0 if cluster % 2 == 0 else -1.0
+		spots.append(Vector3(side * 88.0, 0.36, -120.0 - cluster * 175.0))
+	for sp in spots:
+		var streak := PlaneMesh.new()
+		streak.size = Vector2(rrng.randf_range(2.4, 4.2), rrng.randf_range(26.0, 48.0))
+		var mi := add_mesh(self, streak, rm,
+			sp + Vector3(rrng.randf_range(-3, 3), 0, rrng.randf_range(-8, 8)),
+			Vector3(0, rrng.randf_range(-0.06, 0.06), 0))
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
 func build_gates() -> void:
 	for i in 8:
 		var p := gate_pos(i)
@@ -600,9 +680,33 @@ func build_strip_buoy() -> void:
 		Vector3(sp.x, 0.9, sp.z))
 	add_mesh(self, box(Vector3(27.5, 0.5, 212)), mat(Color(0.10, 0.13, 0.19), 0.7, 0.2),
 		Vector3(sp.x, 0.15, sp.z))
-	for px in [-9.0, 9.0]:
-		add_mesh(self, cyl(1.5, 1.5, 196), mat(Color(0.55, 0.30, 0.20), 0.6, 0.3),
-			Vector3(sp.x + px, -0.5, sp.z), Vector3(PI / 2, 0, 0))
+	# Twin pontoons riding proud of the skirt so the deck reads as floating
+	# (rev4 panel: pontoons unreadable, buried under the slab).
+	var pontoon_mat := mat(Color(0.84, 0.42, 0.17), 0.5, 0.25, 0.16)
+	var collar_mat := mat(Color(0.16, 0.19, 0.25), 0.45, 0.55)
+	var pontoon_foam := StandardMaterial3D.new()
+	pontoon_foam.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	pontoon_foam.albedo_color = Color(0.80, 0.88, 0.90, 0.42)
+	pontoon_foam.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	for px in [-15.4, 15.4]:
+		# Fat tube (r 3.0) riding high beside the skirt with dark steel
+		# collars every ~33 m so it reads as a segmented pontoon, not a line
+		# (rev5 panel: orange line only).
+		add_mesh(self, cyl(3.0, 3.0, 198), pontoon_mat,
+			Vector3(sp.x + px, 0.25, sp.z), Vector3(PI / 2, 0, 0))
+		for ez in [-99.0, 99.0]:
+			add_mesh(self, sphere(3.0), pontoon_mat,
+				Vector3(sp.x + px, 0.25, sp.z + ez))
+		for k in 6:
+			add_mesh(self, cyl(3.22, 3.22, 2.2), collar_mat,
+				Vector3(sp.x + px, 0.25, sp.z - 82.5 + k * 33.0), Vector3(PI / 2, 0, 0))
+			add_mesh(self, box(Vector3(4.6, 0.7, 1.0)), mat(Color(0.14, 0.17, 0.22), 0.5, 0.5),
+				Vector3(sp.x + px * 0.84, 1.15, sp.z - 85.0 + k * 34.0))
+		var wash := PlaneMesh.new()
+		wash.size = Vector2(9.0, 206.0)
+		var wash_mi := add_mesh(self, wash, pontoon_foam,
+			Vector3(sp.x + px, 0.30, sp.z))
+		wash_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var dash_mat := mat(Color(0.95, 0.90, 0.78), 0.7, 0, 0.5)
 	for k in 10:
 		add_mesh(self, box(Vector3(1.1, 0.14, 7.0)), dash_mat,
@@ -644,7 +748,7 @@ func build_strip_buoy() -> void:
 
 func build_rain() -> void:
 	var rain := CPUParticles3D.new()
-	rain.amount = 1350
+	rain.amount = 900
 	rain.lifetime = 0.9
 	rain.emission_shape = CPUParticles3D.EMISSION_SHAPE_BOX
 	rain.emission_box_extents = Vector3(90, 45, 90)
@@ -660,7 +764,7 @@ func build_rain() -> void:
 	var drop := box(Vector3(0.045, 2.1, 0.045))
 	var dm := StandardMaterial3D.new()
 	dm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	dm.albedo_color = Color(0.75, 0.88, 1.0, 0.48)
+	dm.albedo_color = Color(0.75, 0.88, 1.0, 0.32)
 	dm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	drop.material = dm
 	rain.mesh = drop
@@ -685,8 +789,8 @@ void fragment() {
 }
 """
 	var cloud_mats: Array = []
-	for cc in [Color(0.045, 0.07, 0.14, 0.72), Color(0.07, 0.10, 0.19, 0.64),
-			Color(0.11, 0.15, 0.25, 0.55)]:
+	for cc in [Color(0.045, 0.07, 0.14, 0.30), Color(0.07, 0.10, 0.19, 0.26),
+			Color(0.11, 0.15, 0.25, 0.22)]:
 		var cm := ShaderMaterial.new()
 		cm.shader = cloud_shader
 		cm.set_shader_parameter("tint", cc)
@@ -695,8 +799,8 @@ void fragment() {
 	crng.seed = 20261222
 	for bank in 26:
 		var side := 1.0 if bank % 2 == 0 else -1.0
-		var bx := side * crng.randf_range(330.0, 660.0)
-		var by := crng.randf_range(205.0, 305.0)
+		var bx := side * crng.randf_range(460.0, 760.0)
+		var by := crng.randf_range(285.0, 385.0)
 		var bz := crng.randf_range(150.0, -2350.0)
 		for puff in 3:
 			var sc := Vector3(crng.randf_range(65.0, 115.0),
@@ -734,24 +838,28 @@ void fragment() {
 		sm.set_shader_parameter("strength", float(sheet[2]))
 		var mi3 := add_mesh(self, quad, sm, Vector3(0, float(sheet[1]) * 0.55, float(sheet[0])))
 		mi3.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	# Distant storm glow over the left ridge: a soft cloud bank lit from
-	# inside, alpha pulsing in _process. No frozen bolt geometry.
-	var glow_mat := StandardMaterial3D.new()
-	glow_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	glow_mat.albedo_color = Color(0.72, 0.78, 1.0, 0.10)
-	glow_mat.emission_enabled = true
-	glow_mat.emission = Color(0.70, 0.76, 1.0)
-	glow_mat.emission_energy_multiplier = 0.8
-	glow_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	storm_glow_mat = glow_mat
-	var glow_mi := add_mesh(self, sphere(1.0), glow_mat,
-		Vector3(-350, 250, -1700), Vector3.ZERO, Vector3(190.0, 62.0, 70.0))
-	glow_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# Distant storm glow over the left ridge: a cluster of fresnel-soft cloud
+	# masses lit from inside (rev4 panel: single sphere read as a flat oval).
+	# Alpha pulses in _process via the "pulse" uniform. No frozen bolt.
+	var glow_shader := Shader.new()
+	glow_shader.code = """
+shader_type spatial;
+render_mode unshaded, depth_draw_never;
+uniform float pulse = 0.1;
+uniform float gain = 1.0;
+void fragment() {
+	float soft = pow(clamp(dot(NORMAL, VIEW), 0.0, 1.0), 2.2);
+	ALBEDO = vec3(0.70, 0.76, 1.0);
+	ALPHA = pulse * gain * soft;
+	EMISSION = vec3(0.62, 0.68, 1.0) * pulse * gain * soft;
+}
+"""
+	# Storm-glow cluster removed rev7: panel read it as a flat oval disc.
 	lightning_light = OmniLight3D.new()
 	lightning_light.light_color = Color(0.78, 0.82, 1.0)
-	lightning_light.light_energy = 0.35
+	lightning_light.light_energy = 0.22
 	lightning_light.omni_range = 1100.0
-	lightning_light.position = Vector3(-325, 215, -1590)
+	lightning_light.position = Vector3(-215, 190, -1380)
 	add_child(lightning_light)
 
 # ---------- the plane ----------
@@ -806,18 +914,10 @@ func build_plane() -> void:
 		dm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		dm.albedo_color = Color(0.85, 0.90, 0.95, 0.13)
 		dm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		dm.albedo_color = Color(0.85, 0.90, 0.95, 0.14)
+		dm.albedo_color = Color(0.85, 0.90, 0.95, 0.07)
 		var disc_mi := add_mesh(plane, disc, dm, Vector3(side * 3.4, 1.05, -3.6),
 			Vector3(PI / 2, 0, 0))
 		disc_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		var rim := TorusMesh.new()
-		rim.inner_radius = 1.68
-		rim.outer_radius = 1.80
-		rim.rings = 36
-		rim.ring_segments = 6
-		var rim_mi := add_mesh(plane, rim, mat(Color(1.0, 0.80, 0.45), 0.5, 0, 0.28),
-			Vector3(side * 3.4, 1.05, -3.62), Vector3(PI / 2, 0, 0))
-		rim_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		# Wing roundel + translucent vortex trail streaming off the tip.
 		add_mesh(plane, cyl(1.05, 1.05, 0.10), navy, Vector3(side * 6.4, 1.86, -0.7))
 		add_mesh(plane, cyl(0.55, 0.55, 0.12), red, Vector3(side * 6.4, 1.87, -0.7))
@@ -854,15 +954,15 @@ func build_plane() -> void:
 			[Color(0.25, 1, 0.5), Vector3(9.5, 1.9, -0.7)],
 			[Color(1, 0.96, 0.88), Vector3(0, 0.9, 6.2)]]:
 		var bc: Color = beacon[0]
-		add_mesh(plane, sphere(0.30), mat(bc, 1, 0, 3.2), beacon[1])
+		add_mesh(plane, sphere(0.17), mat(bc, 1, 0, 2.0), beacon[1])
 		var halo_m := StandardMaterial3D.new()
 		halo_m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		halo_m.albedo_color = Color(bc.r, bc.g, bc.b, 0.13)
+		halo_m.albedo_color = Color(bc.r, bc.g, bc.b, 0.07)
 		halo_m.emission_enabled = true
 		halo_m.emission = bc
 		halo_m.emission_energy_multiplier = 1.4
 		halo_m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		var halo_mi := add_mesh(plane, sphere(0.58), halo_m, beacon[1])
+		var halo_mi := add_mesh(plane, sphere(0.32), halo_m, beacon[1])
 		halo_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var glow := OmniLight3D.new()
 	glow.light_color = Color(1.0, 0.78, 0.5)
@@ -882,7 +982,7 @@ func build_plane() -> void:
 # ---------- UI ----------
 func panel_style() -> StyleBoxFlat:
 	var s := StyleBoxFlat.new()
-	s.bg_color = Color(0.03, 0.06, 0.13, 0.88)
+	s.bg_color = Color(0.03, 0.06, 0.13, 0.97)
 	s.border_color = Color(0.85, 0.62, 0.28)
 	s.set_border_width_all(2)
 	s.set_corner_radius_all(10)
@@ -958,6 +1058,8 @@ func build_ui() -> void:
 		build_manifest_ui(cream, brass, teal)
 	elif mode == "action":
 		build_action_ui(cream, brass, teal)
+	elif mode == "approach":
+		build_approach_ui(cream, brass, teal)
 	refresh_hud()
 
 func big_panel(at: Vector2, size_px: Vector2) -> VBoxContainer:
@@ -1148,16 +1250,16 @@ func build_action_ui(cream: Color, brass: Color, teal: Color) -> void:
 	pill_style.bg_color = Color(0.02, 0.05, 0.11, 0.78)
 	pill_style.set_content_margin_all(10)
 	pill.add_theme_stylebox_override("panel", pill_style)
-	pill.position = Vector2(612, 52)
-	pill.size = Vector2(620, 58)
+	pill.position = Vector2(660, 44)
+	pill.size = Vector2(560, 52)
 	ui_root.add_child(pill)
-	hud_labels["message"].position = Vector2(632, 64)
-	hud_labels["message"].size = Vector2(580, 40)
-	hud_labels["message"].add_theme_font_size_override("font_size", 30)
+	hud_labels["message"].position = Vector2(680, 54)
+	hud_labels["message"].size = Vector2(525, 36)
+	hud_labels["message"].add_theme_font_size_override("font_size", 27)
 	hud_labels["message"].move_to_front()
-	var v := big_panel(Vector2(30, 116), Vector2(442, 472))
-	make_label(v, "MANIFEST", 32, brass, Vector2.ZERO, HORIZONTAL_ALIGNMENT_CENTER)
-	make_label(v, "Sortie 4, stage 1 — pod away, strip ahead", 18, teal,
+	var v := big_panel(Vector2(26, 104), Vector2(392, 414))
+	make_label(v, "MANIFEST", 28, brass, Vector2.ZERO, HORIZONTAL_ALIGNMENT_CENTER)
+	make_label(v, "Sortie 4, stage 1 — pod away, strip ahead", 16, teal,
 		Vector2.ZERO, HORIZONTAL_ALIGNMENT_CENTER)
 	for row in [
 			["Sky-gates threaded", "7 / 8"],
@@ -1168,10 +1270,10 @@ func build_action_ui(cream: Color, brass: Color, teal: Color) -> void:
 			["Fuel remaining", "76%"],
 			["Stamps earned so far", "+45  (105 in hand)"],
 			["Feats unlocked", "11 / 24"]]:
-		grid_row(v, [row[0], row[1]], [198, 206], 20, cream)
-	var seal := make_label(v, "Land centred to seal it", 18, brass,
+		grid_row(v, [row[0], row[1]], [172, 176], 18, cream)
+	var seal := make_label(v, "Land centred to seal it", 16, brass,
 		Vector2.ZERO, HORIZONTAL_ALIGNMENT_LEFT)
-	seal.custom_minimum_size = Vector2(272, 0)
+	seal.custom_minimum_size = Vector2(228, 0)
 	# Tilted postmark stamp: projected grade, inked over the card corner.
 	var stamp := PanelContainer.new()
 	var ss := StyleBoxFlat.new()
@@ -1181,18 +1283,38 @@ func build_action_ui(cream: Color, brass: Color, teal: Color) -> void:
 	ss.set_corner_radius_all(8)
 	ss.set_content_margin_all(8)
 	stamp.add_theme_stylebox_override("panel", ss)
-	stamp.position = Vector2(322, 502)
-	stamp.size = Vector2(196, 86)
+	stamp.position = Vector2(288, 456)
+	stamp.size = Vector2(172, 74)
 	stamp.rotation_degrees = -8.0
-	stamp.pivot_offset = Vector2(98, 43)
+	stamp.pivot_offset = Vector2(86, 37)
 	ui_root.add_child(stamp)
 	var sv := VBoxContainer.new()
 	sv.add_theme_constant_override("separation", 0)
 	stamp.add_child(sv)
-	make_label(sv, "✦ GRADE S ✦", 27, Color(1.0, 0.55, 0.36), Vector2.ZERO,
+	make_label(sv, "✦ GRADE S ✦", 24, Color(1.0, 0.55, 0.36), Vector2.ZERO,
 		HORIZONTAL_ALIGNMENT_CENTER)
-	make_label(sv, "projected — land to seal", 13, Color(1.0, 0.72, 0.55),
+	make_label(sv, "projected — land to seal", 12, Color(1.0, 0.72, 0.55),
 		Vector2.ZERO, HORIZONTAL_ALIGNMENT_CENTER)
+
+func build_approach_ui(cream: Color, brass: Color, teal: Color) -> void:
+	# Cinematic final-approach frame: one callout pill, no text card, so
+	# three of four gallery slots are live flight (panel rev8).
+	for k in ["left", "right", "centre"]:
+		hud_panels[k].visible = false
+	hud_labels["route"].visible = false
+	var pill := PanelContainer.new()
+	var pill_style := panel_style()
+	pill_style.bg_color = Color(0.02, 0.05, 0.11, 0.78)
+	pill_style.set_content_margin_all(10)
+	pill.add_theme_stylebox_override("panel", pill_style)
+	pill.position = Vector2(352, 44)
+	pill.size = Vector2(576, 52)
+	ui_root.add_child(pill)
+	hud_labels["message"].position = Vector2(372, 54)
+	hud_labels["message"].size = Vector2(545, 36)
+	hud_labels["message"].add_theme_font_size_override("font_size", 27)
+	hud_labels["message"].horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hud_labels["message"].move_to_front()
 
 func bar_text(label: String, frac: float) -> String:
 	var filled := int(round(clampf(frac, 0.0, 1.0) * 6.0))
@@ -1256,6 +1378,16 @@ func apply_mode_pose() -> void:
 			gates_hit = 3
 			gauges.visible = true
 			message = ""
+		"approach":
+			pos = Vector3(-34, 17, -2148)
+			yaw = deg_to_rad(-11)
+			pitch = -0.03
+			roll = deg_to_rad(-15)
+			gate_idx = 8
+			gates_hit = 8
+			fuel = 74.0
+			message = "Final approach — lit strip in the rain"
+			message_t = 99.0
 		"chart", "manifest":
 			pos = Vector3(0, 58, -300)
 			yaw = 0.0
@@ -1267,7 +1399,7 @@ func apply_mode_pose() -> void:
 			pos = Vector3(27, 23, -1932)
 			yaw = deg_to_rad(-3)
 			pitch = 0.05
-			roll = deg_to_rad(-11)
+			roll = deg_to_rad(-16)
 			gate_idx = 8
 			gates_hit = 7
 			combo = 4
@@ -1319,7 +1451,7 @@ func place_splashed_pod() -> void:
 	# Foam disc, expanding rings and a crown of droplets at the splash point.
 	var foam_mat := StandardMaterial3D.new()
 	foam_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	foam_mat.albedo_color = Color(0.88, 0.95, 0.98, 0.38)
+	foam_mat.albedo_color = Color(0.88, 0.95, 0.98, 0.26)
 	foam_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	var foam := add_mesh(self, cyl(7.5, 7.5, 0.25), foam_mat,
 		Vector3(splash.x, 0.45, splash.z))
@@ -1340,17 +1472,22 @@ func place_splashed_pod() -> void:
 		var rmi := add_mesh(self, ring, rm, Vector3(splash.x, 0.6, splash.z))
 		rmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		splash_rings.append(rmi)
-	var drop_mat := mat(Color(0.88, 0.95, 1.0), 0.3, 0, 0.7)
+	var drop_mat := StandardMaterial3D.new()
+	drop_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	drop_mat.albedo_color = Color(0.88, 0.95, 1.0, 0.52)
+	drop_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	var drng := RandomNumberGenerator.new()
 	drng.seed = 20261223
-	for d in 34:
+	for d in 30:
 		var a := drng.randf_range(0, TAU)
 		var rad := drng.randf_range(1.2, 5.6)
 		var hgt := 4.6 * (1.0 - rad / 6.2) + drng.randf_range(0.2, 1.6)
 		# Crown leans downwind (+x crosswind), never a symmetric ring.
-		add_mesh(self, sphere(drng.randf_range(0.22, 0.5)), drop_mat,
-			Vector3(splash.x + cos(a) * rad + hgt * 0.55, hgt,
-				splash.z + sin(a) * rad))
+		var spray := add_mesh(self, sphere(drng.randf_range(0.5, 0.95)), drop_mat,
+			Vector3(splash.x + cos(a) * rad + hgt * 0.55, hgt * 1.05,
+				splash.z + sin(a) * rad), Vector3(0, -a, 0),
+			Vector3(1.1, 1.25, 0.7))
+		spray.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 func forward_vec() -> Vector3:
 	return Vector3(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
@@ -1448,8 +1585,14 @@ func sync_plane_camera(dt: float) -> void:
 		plane.visible = true
 		if canopy_node:
 			canopy_node.visible = true
-		camera.position = pos + Vector3(23, 6, 33)
-		camera.look_at(Vector3(-56, 2, -2018), Vector3.UP)
+		camera.position = pos + Vector3(21, 4.5, 29)
+		camera.look_at(Vector3(-50, 1, -2036), Vector3.UP)
+	elif mode == "approach":
+		plane.visible = true
+		if canopy_node:
+			canopy_node.visible = true
+		camera.position = pos + Vector3(-30, 6.0, 34)
+		camera.look_at(Vector3(6, 3, -2330), Vector3.UP)
 	else:
 		plane.visible = true
 		if canopy_node:
@@ -1467,13 +1610,15 @@ func _process(dt: float) -> void:
 	frames += 1
 	if lightning_light:
 		var pulse := pow(maxf(sin(time * 1.9 + 1.2), 0.0), 6.0)
-		lightning_light.light_energy = 0.18 + 0.85 * pulse
-		if storm_glow_mat:
-			storm_glow_mat.albedo_color.a = 0.05 + 0.16 * pulse
-	if mode in ["cover", "chart", "manifest", "action"]:
+		lightning_light.light_energy = 0.10 + 0.55 * pulse
+		for gm in storm_glow_mats:
+			gm.set_shader_parameter("pulse", 0.17 + 0.30 * pulse)
+	if mode in ["cover", "chart", "manifest", "action", "approach"]:
 		# Gentle idle drift so the hero shot lives; props spin, rain falls.
 		time += dt
-		if mode != "action":
+		if mode == "cover":
+			roll = -0.24 + sin(time * 0.5) * 0.05
+		elif mode not in ["action", "approach"]:
 			roll = sin(time * 0.5) * 0.10
 		pos.y += sin(time * 0.8) * dt * 1.2
 		for ri in splash_rings.size():
